@@ -1,90 +1,136 @@
-# 成绩统计小工具
+# 成绩统计工具
 
-一个用 Python 写的成绩统计小项目，按三个版本迭代：
+一条命令完成：**读取文本 → 导入 SQLite → SQL 聚合统计 → 大模型生成中文点评 → 输出报告**。
 
-1. **v1（txt 版）**：读 `data/scores.txt` → 算平均分/最高分/不及格 → 写报告
-2. **v2（SQLite 版）**：数据存进 SQLite 数据库，用 SQL 查询、分组、排序
-3. **v3（LLM 版）**：把统计结果发给大模型，自动生成中文分析摘要
+从三个独立脚本迭代而来，最后合并为按职责分层的结构。
 
-尽量只用 Python 自带标准库（v3 发 HTTP 请求用到 `requests`）。
+## 功能
 
-## 各版本能干什么
+运行 `python grade_tool.py` 后，程序依次做四件事：
 
-### v1 · `grade_tool.py`（txt 版）
-- 从 `data/scores.txt` 读取学生姓名和分数（每行一个，逗号隔开）
-- 算出平均分、最高分、不及格人数
-- 终端打印摘要，并把完整报告写到 `output/report.txt`
-
-### v2 · `grade_tool_sqlite.py`（SQLite 版）
-- 把成绩存进 `data/scores.db`（SQLite，Python 自带，零安装）
-- 用 SQL 演示六个关键字：`SELECT / WHERE / GROUP BY / JOIN / ORDER BY / LIMIT`
-- 额外统计及格率（及格人数 ÷ 总人数）
-
-### v3 · `llm_summary.py`（LLM 版）
-- 读取统计结果，POST 给 OpenAI 兼容接口（本项目用 AMD 开发者平台）
-- 大模型返回一段中文点评，自动生成「人话分析」
-- key 与代码分离（本地 `key.txt` + `.gitignore` 保护）
-- 多模型自动降级：一个满负载（429）自动换下一个
+1. **读取** `data/scores.txt`，解析为 `Student` 对象。空行、字段不足、分数不是数字的行会被跳过并在 stderr 告警，不中断读取。
+2. **导入** SQLite（`data/scores.db`），全量刷新 `students` 与 `classes` 两张表。
+3. **统计**：整体人数/平均分/最高最低/及格率，以及按班级分组的人数、平均分、及格率、排名（`JOIN` + `GROUP BY` + `CASE WHEN` + `ORDER BY` + `LIMIT`）。
+4. **点评**：把统计结果交给大模型，生成一段中文分析与建议，与统计结果一起写入 `output/report.txt`。
 
 ## 项目结构
 
 ```
 grade-tool/
-├── grade_tool.py          # v1 主程序（txt → 统计 → 报告）
-├── grade_tool_sqlite.py   # v2 SQLite 版（建表/查询/分组/JOIN/排序/及格率）
-├── llm_summary.py         # v3 LLM 版（调大模型生成分析摘要）
-├── test_grade_tool.py     # v1 验收脚本
-├── key.txt                # 本地 key（被 .gitignore 忽略，不上传）
+├── grade_tool.py        # 命令行入口，只做编排，不写业务细节
+├── models.py            # 数据模型：Student / Klass
+├── reader.py            # 文本 -> 对象（只解析，不统计、不碰数据库）
+├── stats.py             # 内存里的纯计算：平均分 / 最高分 / 不及格名单
+├── store.py             # SQLite：建表、导入、聚合查询
+├── llm.py               # 大模型调用与多模型降级
+├── simple_rag.py        # 手册切分、检索和问答
+├── handbook.txt         # 教学评估及辅导参考手册
+├── test_grade_tool.py   # 验收脚本，含命令行和降级用例
 ├── data/
-│   └── scores.txt         # v1 输入数据
-└── output/
-    └── .gitkeep
+│   ├── scores.txt       # 成绩数据
+│   ├── classes.csv      # 班级表（class_id, 班名, 班主任）
+│   └── scores.db        # 运行后生成，不入库
+├── output/
+│   └── report.txt       # 运行后生成，不入库
+└── key.txt              # 本地密钥，不入库
 ```
 
-## 怎么运行
+分层的原因：解析层不关心数据存在哪，存储层不关心数据从哪来。改数据源只动 `reader.py`，
+换数据库只动 `store.py`，两边互不影响。
+
+## 数据格式
+
+`data/scores.txt`，每行 `姓名,分数` 或 `姓名,分数,班级编号`：
+
+```
+张三,85,1
+李四,92,1
+```
+
+`data/classes.csv`，每行 `班级编号,班名,班主任`，以 `#` 开头的行视为注释：
+
+```
+# class_id,class_name,teacher
+1,一班,王老师
+```
+
+两个文件都按 `utf-8-sig` 读取，兼容带 BOM 和不带 BOM 的 UTF-8 文件。
+
+班级编号为空或在班级表中查不到的成绩仍计入整体统计，报告会分别列出两类记录的人数。
+班级统计和排名以班级编号分组，同名班级分别计算。
+
+## 运行
+
+需要 Python 3.10 或更高版本。离线统计使用标准库。启用模型点评时，请先安装 `requests`：
 
 ```bash
-# v1：txt 版
-python grade_tool.py
-
-# v2：SQLite 版
-python grade_tool_sqlite.py
-
-# v3：LLM 版（需先在 key.txt 填入 API key）
-python llm_summary.py
+python -m pip install requests
 ```
-
-跑 v1 的验收脚本：
 
 ```bash
-python test_grade_tool.py
+python grade_tool.py                                   # 完整流程
+python grade_tool.py --no-llm                          # 跳过点评，只出统计
+python grade_tool.py --input 我的分数.txt --output 我的报告.txt
+python grade_tool.py --pass-line 70                    # 自定义及格线
+python grade_tool.py --rag                             # 用手册关键词检索辅助点评
+python grade_tool.py --help
 ```
 
-## 安全说明：key 不上仓库
+数据库和报告必须各用独立路径，并与成绩文件、班级表的路径区分开。
 
-`llm_summary.py` 需要的 API key 放在本地 `key.txt`；`.gitignore` 已忽略 `key.txt`、`*.key`、`scores.db`，**不会推到 GitHub**。程序会先读环境变量，没有再读 `key.txt`。
+`--rag` 按关键词检索 `handbook.txt`，将命中的章节与本次统计一并发送给点评模型。
+报告中会列出检索到的章节。手册按章节切分，检索在本地按共有词片数量排序，
+不需要额外的检索接口或密钥。生成点评仍使用原有点评 API 的密钥。
+手册无法读取或没有匹配章节时生成普通点评。
+与 `--no-llm` 同时使用时跳过点评和手册检索。
+
+可运行 `python simple_rag.py` 单独体验手册问答。
+
+跑验收脚本：
+
+```bash
+python test_grade_tool.py     # 失败时退出码为 1，模型相关测试使用模拟响应
+```
+
+## 安全说明：密钥不入库
+
+`llm.py` 读取密钥的顺序是：环境变量 `LLM_API_KEY` / `DEEPSEEK_API_KEY` → 同目录 `key.txt`。
+
+`key.txt`、`*.key`、`scores.db`、`output/report.txt` 均已写入 `.gitignore`。
+其中前两项是安全要求，后两项是运行产物——它们每次执行都会变化，入库只会制造无意义的 diff。
+
+密钥不能写进代码：一次提交就会永久留在 git 历史里，后续删除也能被检出。
 
 ## 设计取舍
 
 **为什么用 SQLite 而不是 MySQL / PostgreSQL**
-这个工具的定位是本地单人使用、无需部署。SQLite 是 Python 内置模块，零安装、单文件，
-备份就是复制一个 `.db` 文件。换成服务型数据库不会带来任何收益，只会增加部署和运维负担。
+本地单人使用、无需部署。SQLite 是 Python 内置模块，零安装、单文件，备份就是复制一个 `.db`。
+换成服务型数据库不带来任何收益，只增加部署与运维成本。
+反过来，如果将来需要多进程并发写就必须换——SQLite 的写锁是库级（整库一把锁），不是行级。
 
-**为什么只引入 `requests` 一个第三方库**
-v1 和 v2 只用 `os` / `sqlite3` 这类标准库，小工具不值得为一点功能引入依赖链。
-v3 需要做 HTTP 请求和 JSON 编解码，手写 `urllib` 反而增加出错面，因此只引入 `requests`。
+**为什么导入采用全量刷新**
+`replace_all` 先清空再写入。数据量小的时候这样最不容易出错，也不会出现重复行。
+真实场景应当改成按主键增量 upsert，否则每次运行都会丢历史。
 
-**为什么 key 不写在代码里**
-key 写在代码里，一次提交就会永久留在 git 历史中，即使后续删除也仍可被检出。
-因此 key 从环境变量读取，本地调试时回退到 `key.txt`，并由 `.gitignore` 拦截。
+**为什么同时保留 stats.py 和 store.py 两套统计**
+`stats.py` 是在内存里的对象列表上算，适合小数据、便于单元测试；
+`store.py` 是把聚合下推到数据库，适合大数据、避免把全表拉到内存。
+两条路都留一份，是为了说清"同一件事在哪个层次做更合适"。
+
+**为什么给模型的输入是纯文本而不是 JSON**
+同一份数据转成 JSON，会多出大量引号、括号和重复的键名，token 翻倍；
+而模型读纯文本并不吃亏。结构化数据是给程序用的，自然语言才是给模型用的。
 
 **为什么要有模型降级**
-免费额度的模型在高峰期会返回 429（并发超限）。单模型调用一旦失败整个流程就中断，
-因此按列表顺序依次尝试，前一个不可用自动切换到下一个，提高流程的可用性。
+免费额度的模型在高峰期会返回 429（并发超限），单模型调用一失败整个流程就断。
+因此按 `MODELS` 顺序依次尝试，前一个不可用自动换下一个。
+代价是延迟升高——这个取舍是有意的：这是离线批处理任务，可用性比响应时间重要。
 
-## 已知局限与后续方向
+## 已知局限
 
-- 输入文件格式固定为「姓名,分数」，遇到空行或字段缺失会抛异常，尚未做容错
-- 数据库路径写死为 `data/scores.db`，不支持命令行参数指定，可用 `argparse` 改进
-- 没有并发控制，多个进程同时写入可能冲突
-- 统计结果目前只输出文本报告，可扩展导出 CSV / Excel
+- 导入是全量刷新，没有增量更新，历史数据不会保留
+- 没有并发控制，多个进程同时写同一个 `.db` 会冲突
+- 班级表格式错误会直接抛异常而不是跳过；这是有意的——配置类数据错了应当立刻暴露，
+  跳过只会让问题晚一点在更难排查的地方出现
+- 点评质量依赖模型，没有事实校验；模型可能给出与数据不符的解读
+- 报告只输出文本，未支持导出 CSV / Excel
